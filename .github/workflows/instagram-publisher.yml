@@ -1,0 +1,169 @@
+# Publishes the Instagram half of celeste-social-scheduler from GitHub's
+# runners, so the queue does not depend on the laptop being awake.
+#
+# WHY INSTAGRAM NEEDS A RUNNER AT ALL
+# Facebook can be scheduled: the Graph API takes published=false plus a
+# scheduled_publish_time and Meta holds the post. Instagram cannot.
+# /{ig-user}/media_publish accepts a creation_id and nothing else -- no time
+# parameter anywhere in the API -- and an unpublished container expires after
+# 24 hours. So an Instagram post is made by whatever process is awake at the
+# minute it falls due.
+#
+# WHY THIS REPOSITORY IS PUBLIC
+# Actions minutes. A post costs ~1.07 billable minutes (measured over 55 runs
+# and 109 posts on 2026-12-23), so the ~975 posts/day this queue carries need
+# roughly 31,000 minutes a month. A private repository on GitHub Free grants a
+# $12/month compute allowance -- about 2,000 minutes -- and then blocks
+# further usage, which is exactly what happened on 2026-12-23: the allowance
+# ran out, the publisher could not run at all, and ~400 reels went stale.
+# Public repositories get unlimited Actions minutes. That is the only reason
+# this code is public, and it is why nothing secret may ever be added to it.
+#
+# WHAT IS PUBLIC AND WHAT IS NOT
+# Public: this workflow and the scheduler package. That is all.
+# NOT public: the queue. It names every account, every caption and every
+# posting time, so it stays on the private repository and is pulled in at run
+# time with STATE_REPO_TOKEN. Keeping it out also keeps this repository small
+# -- the queue is a 17 MB single-line JSON rewritten on every run, which grows
+# a repository by 75-190 MB a day and would bury a public one within weeks.
+#
+# SECRETS THIS NEEDS
+#   META_PUBLISH_TOKEN  the Meta system-user token that does the posting
+#   STATE_REPO_TOKEN    a fine-grained PAT with Contents: read+write on the
+#                       PRIVATE repository named in STATE_REPO, and nothing
+#                       else. It is never echoed; GitHub masks it in logs.
+#
+# Secrets are safe in a public repository as long as no workflow here can be
+# triggered by an outsider. The two triggers below are workflow_dispatch
+# (requires write access) and schedule (runs only on the default branch of
+# this repository). There is deliberately no pull_request trigger: a fork PR
+# must never be able to run with these secrets.
+name: Instagram publisher
+
+on:
+  schedule:
+    # Twice an hour. On the PRIVATE repository this cron never once fired --
+    # 11 runs on record, every one event=workflow_dispatch, none ever
+    # event=schedule, with the cron confirmed present on the default branch
+    # and the workflow active. That matched a community cluster of Free-plan
+    # private repositories through 2026. It may behave differently here, since
+    # this repository is public, but DO NOT rely on it: the trigger of record
+    # is still the Apps Script. If this does start firing, no harm follows --
+    # the concurrency group below stops two publishers overlapping, and the
+    # Apps Script stands down when it sees a recent run.
+    #
+    # :07 and :37 rather than :00 and :30, because GitHub delays scheduled
+    # runs at the top of the hour when the platform is busy.
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report what would post and contact Meta for nothing
+        type: boolean
+        default: false
+
+# One publisher at a time. Two overlapping runs would each load the queue,
+# each find the same slot armed, and each post it.
+concurrency:
+  group: instagram-publisher
+  cancel-in-progress: false
+
+env:
+  # The PRIVATE repository that holds the queue, and the orphan branch it
+  # lives on. The queue is rewritten on every publish, so it has no business
+  # in the history of either repository's default branch.
+  STATE_REPO: codecrafter-expo/virtulift-workspace
+  STATE_BRANCH: scheduler-state
+
+# This repository is only ever read by the job. Everything written goes to the
+# state repository with STATE_REPO_TOKEN, so the default token needs nothing.
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # A blocked run used to sit here asleep until this timeout killed it,
+    # which is what consumed the old allowance. runner.py now leaves at the
+    # first app-level rate limit, so this is a backstop, not the normal path.
+    timeout-minutes: 25
+    steps:
+      - name: Check out the publisher
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check out the queue from the private repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.STATE_REPO }}
+          ref: ${{ env.STATE_BRANCH }}
+          token: ${{ secrets.STATE_REPO_TOKEN }}
+          path: .queue
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install --disable-pip-version-check --quiet "requests>=2.31"
+
+      - name: Put the queue where the scheduler looks for it
+        run: |
+          mkdir -p state
+          cp .queue/queue.json state/queue.json
+
+      - name: Publish whatever is due
+        env:
+          META_PUBLISH_TOKEN: ${{ secrets.META_PUBLISH_TOKEN }}
+          # The laptop's runner compares its own id against the one stamped
+          # into the queue and stands down. This is what stops both machines
+          # publishing the same reel.
+          CELESTE_RUNNER_ID: github-actions
+          CELESTE_TZ: America/New_York
+          PYTHONUTF8: '1'
+        run: |
+          args=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then args="--dry-run"; fi
+          python -m scheduler.runner $args
+          echo "::group::runner.log (tail)"
+          tail -n 60 state/runner.log 2>/dev/null || echo "(no log written)"
+          echo "::endgroup::"
+
+      # Always, including after a failure. The runner writes the queue as it
+      # goes and marks a slot "publishing" before it contacts Meta, so a run
+      # that died halfway has already recorded what it did. Losing that write
+      # is what makes the next run post the same reel again.
+      - name: Save the queue back
+        if: always()
+        run: |
+          cp state/queue.json .queue/queue.json
+          cd .queue
+          if git diff --quiet -- queue.json; then
+            echo "queue unchanged -- nothing published this run"
+            exit 0
+          fi
+          git config user.name  "celeste-scheduler"
+          git config user.email "celeste-scheduler@users.noreply.github.com"
+          git add queue.json
+          git commit -m "scheduler state $(date -u '+%Y-%m-%d %H:%MZ')"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:${{ env.STATE_BRANCH }}; then exit 0; fi
+            echo "push rejected (attempt $attempt); rebasing onto the branch tip"
+            git pull --rebase --autostash origin ${{ env.STATE_BRANCH }} || exit 1
+          done
+          echo "could not push the queue back after three attempts"
+          exit 1
+
+      # The log can name accounts and slot ids, so it is kept for a fortnight
+      # on a failure only. Artifacts of a public repository are downloadable
+      # by anyone, so nothing here may write a token into that log.
+      - name: Keep the log when something went wrong
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-log-${{ github.run_id }}
+          path: state/runner.log
+          retention-days: 14
+          if-no-files-found: ignore

@@ -1,0 +1,15 @@
+# Nothing that can carry a credential or the queue may ever be committed here:
+# this repository is PUBLIC so that GitHub Actions minutes are free, and a
+# public repository cannot be un-published once something is pushed to it.
+.env
+*.env
+!.env.example
+state/
+*.log
+accounts.json
+*token*.json
+credentials*.json
+*.pem
+*.key
+__pycache__/
+*.pyc
